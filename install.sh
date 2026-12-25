@@ -291,7 +291,8 @@ fi
 if [ ! -s "$TUNNEL_TOKEN_FILE" ]; then
   ttok="$(api GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/token")"
   jok "$ttok" || { echo "$ttok" >&2; die "failed to fetch tunnel token"; }
-  val="$(jget "$ttok" "value")"
+  # the API returns result as a bare string: "result":"eyJh..."
+  val="$(printf '%s' "$ttok" | tr -d '\n' | sed -n 's/.*"result"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
   [ -n "$val" ] || { echo "$ttok" >&2; die "tunnel token empty"; }
   printf '%s' "$val" > "$TUNNEL_TOKEN_FILE"; chmod 600 "$TUNNEL_TOKEN_FILE"
 fi
