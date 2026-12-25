@@ -91,7 +91,7 @@ done
 [ "$(id -u)" = "0" ] || die "must run as root"
 command -v sed >/dev/null 2>&1 || die "sed is required"
 have_http=""
-for c in curl wget python3 /usr/local/bin/python3 /usr/bin/python3; do
+for c in curl wget python3 /usr/local/bin/python3 /usr/bin/python3 python2 /usr/bin/python2 /usr/bin/python; do
   if command -v "$c" >/dev/null 2>&1; then have_http=1; break; fi
 done
 if [ -z "$have_http" ]; then
@@ -106,18 +106,33 @@ py_http() {
   # py_http <GET|POST|PUT|PATCH|DELETE> <url> <header-line> <body|""> [outfile]
   local method="$1" url="$2" hdr="$3" body="${4:-}" out="${5:-}"
   local py=""
-  for c in python3 /usr/local/bin/python3 /usr/bin/python3 /opt/bin/python3; do
+  for c in python3 /usr/local/bin/python3 /usr/bin/python3 /opt/bin/python3 python2 /usr/bin/python2 /usr/bin/python; do
     if command -v "$c" >/dev/null 2>&1; then py="$c"; break; fi
   done
-  [ -n "$py" ] || { echo "no python3 found" >&2; return 1; }
+  [ -n "$py" ] || { echo "no python found" >&2; return 1; }
   "$py" - "$method" "$url" "$hdr" "$body" "$out" <<'PYEOF'
+# -*- coding: utf-8 -*-
 import sys, socket, ssl
 try:
     import urllib.parse as up
 except ImportError:
     import urlparse as up
+PY2 = sys.version_info[0] < 3
+try:
+    text_type = basestring
+except NameError:
+    text_type = str
+def tobytes(x):
+    if isinstance(x, bytes):
+        return x
+    return x.encode("utf-8")
+def emit_bytes(buf):
+    if PY2:
+        sys.stdout.write(buf)
+    else:
+        sys.stdout.buffer.write(buf)
 method, url, hdr, body, out = sys.argv[1:6]
-b = body.encode() if body else b""
+b = tobytes(body) if body else b""
 
 def fetch(url, method, b, hdr, depth=0):
     u = up.urlsplit(url)
@@ -131,10 +146,13 @@ def fetch(url, method, b, hdr, depth=0):
     if b:
         lines.append("Content-Type: application/json")
         lines.append("Content-Length: %d" % len(b))
-    req = ("\r\n".join(lines) + "\r\n\r\n").encode() + b
+    req = tobytes("\r\n".join(lines) + "\r\n\r\n") + b
     s = socket.create_connection((host, port), timeout=40)
     if u.scheme == "https":
-        s = ssl.create_default_context().wrap_socket(s, server_hostname=host)
+        if PY2:
+            s = ssl.wrap_socket(s)
+        else:
+            s = ssl.create_default_context().wrap_socket(s, server_hostname=host)
     s.sendall(req)
     head = b""
     while b"\r\n\r\n" not in head:
@@ -167,7 +185,7 @@ def fetch(url, method, b, hdr, depth=0):
         if f is not None:
             f.write(x)
         else:
-            sys.stdout.buffer.write(x)
+            emit_bytes(x)
     if chunked:
         # consume chunks from buf
         while True:
