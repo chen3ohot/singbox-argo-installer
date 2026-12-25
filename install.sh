@@ -467,6 +467,37 @@ if [ -z "$ZONE_ID" ]; then
 fi
 [ -n "$ZONE_ID" ] || die "could not resolve zone for $HOST; pass --zone"
 
+# ---------------- random helpers ----------------
+# awk srand() seeds from the wall clock, so two hosts installed in the same
+# second get the same UUID / WS path / port. Use /dev/urandom instead.
+rand_hex() { # bytes -> hex chars
+  od -An -tx1 -N "$1" /dev/urandom 2>/dev/null | tr -d ' \n'
+}
+gen_uuid() {
+  local h
+  h="$(rand_hex 16)"
+  [ "${#h}" -eq 32 ] || die "cannot read /dev/urandom"
+  # 8-4-4-4-12, version 4 nibble, RFC4122 variant nibble.
+  # POSIX-safe slicing (no ${var:off:len}, which ash/busybox sh lacks).
+  local a b c d e
+  a="$(printf '%s' "$h" | cut -c1-8)"
+  b="$(printf '%s' "$h" | cut -c9-12)"
+  c="$(printf '%s' "$h" | cut -c14-16)"
+  d="$(printf '%s' "$h" | cut -c18-20)"
+  e="$(printf '%s' "$h" | cut -c21-32)"
+  printf '%s-%s-4%s-a%s-%s\n' "$a" "$b" "$c" "$d" "$e"
+}
+
+gen_port() {
+  local n=""
+  n="$(od -An -tu2 -N2 /dev/urandom 2>/dev/null | tr -d ' ')"
+  case "$n" in ''|*[!0-9]*) die "cannot read /dev/urandom" ;; esac
+  echo $(( 20000 + n % 40000 ))
+}
+gen_ws_path() {
+  echo "/$(rand_hex 8)"
+}
+
 # ---------------- port / uuid / path (reuse existing state on re-run) ----------------
 # meta.env is written before the config; on a re-run keep the same port, UUID
 # and WS path so clients do not break and the running process keeps matching.
@@ -474,18 +505,18 @@ meta_get() { [ -f "$META_FILE" ] && sed -n "s/^$1=//p" "$META_FILE" | head -n1 |
 
 if [ -z "$PORT" ]; then
   PORT="$(meta_get PORT)"
-  [ -n "$PORT" ] || PORT="$(awk 'BEGIN{srand(); printf "%d", 20000+int(rand()*40000)}')"
+  [ -n "$PORT" ] || PORT="$(gen_port)"
 fi
 case "$PORT" in ''|*[!0-9]*) die "bad --port: $PORT" ;; esac
 [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65535 ] || die "port out of range: $PORT"
 
 if [ -z "$UUID" ]; then
   UUID="$(meta_get UUID)"
-  [ -n "$UUID" ] || UUID="$(awk 'BEGIN{srand(); printf "%04x%04x-%04x-4%03x-%04x-%04x%04x%04x", int(rand()*65536), int(rand()*65536), int(rand()*65536), int(rand()*4096), int(rand()*16384)+32768, int(rand()*65536), int(rand()*65536), int(rand()*65536)}')"
+  [ -n "$UUID" ] || UUID="$(gen_uuid)"
 fi
 if [ -z "$WS_PATH" ]; then
   WS_PATH="$(meta_get WS_PATH)"
-  [ -n "$WS_PATH" ] || WS_PATH="/$(awk 'BEGIN{srand(); printf "%08x%08x", int(rand()*4294967295), int(rand()*4294967295)}')"
+  [ -n "$WS_PATH" ] || WS_PATH="$(gen_ws_path)"
 fi
 
 log "host=$HOST zone=$ZONE_ID account=$ACCOUNT_ID arch=$SB_ARCH port=$PORT sing-box=$SINGBOX_VERSION"
