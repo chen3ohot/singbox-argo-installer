@@ -78,18 +78,71 @@ done
 
 [ "$(id -u)" = "0" ] || die "must run as root"
 command -v sed >/dev/null 2>&1 || die "sed is required"
-if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-  die "need curl or wget (neither is installed)"
+if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1 \
+   && ! command -v python3 >/dev/null 2>&1 && ! command -v python >/dev/null 2>&1; then
+  die "need curl, wget or python3 (none is installed)"
 fi
 
-# HTTP helpers: curl when present, otherwise GNU wget (DSM 6/7 ship wget even
-# when curl is missing; busybox wget has no --header, so we require GNU wget).
+# python helper used only when neither curl nor wget exists (some Synology
+# DSM boxes have neither). Synology patches http.client to route through
+# SynoProxy; syno_bypass_synoproxy=True skips that (otherwise connections
+# stall on the SynoProxy port).
+py_http() {
+  # py_http <GET|POST|PUT|PATCH|DELETE> <url> <header-line> <body|""> [outfile]
+  local method="$1" url="$2" hdr="$3" body="${4:-}" out="${5:-}"
+  local py="python3"
+  command -v python3 >/dev/null 2>&1 || py="python"
+  "$py" - "$method" "$url" "$hdr" "$body" "$out" <<'PYEOF'
+import sys, urllib.parse
+method, url, hdr, body, out = sys.argv[1:6]
+kw = {"timeout": 40}
+try:
+    import http.client, inspect
+    if "syno_bypass_synoproxy" in inspect.signature(http.client.HTTPConnection.__init__).parameters:
+        kw["syno_bypass_synoproxy"] = True
+except Exception:
+    pass
+import urllib.request
+req = urllib.request.Request(url, data=body.encode() if body else None, method=method)
+if hdr:
+    k, _, v = hdr.partition(":")
+    req.add_header(k.strip(), v.strip())
+if body:
+    req.add_header("Content-Type", "application/json")
+# urllib.request.urlopen has no syno kwarg: use Request with a custom opener that
+# constructs HTTPSConnection passing the kwarg through a patched HTTPSHandler
+try:
+    import http.client, inspect
+    if "syno_bypass_synoproxy" in inspect.signature(http.client.HTTPConnection.__init__).parameters:
+        orig = http.client.HTTPSConnection
+        class H(orig):
+            def __init__(self, *a, **k):
+                k["syno_bypass_synoproxy"] = True
+                super().__init__(*a, **k)
+        http.client.HTTPSConnection = H
+except Exception:
+    pass
+try:
+    with urllib.request.urlopen(req, timeout=40) as r:
+        data = r.read()
+    if out:
+        open(out, "wb").write(data)
+    else:
+        sys.stdout.buffer.write(data)
+except Exception as e:
+    sys.stderr.write("%s\n" % e); sys.exit(1)
+PYEOF
+}
+
+# HTTP helpers: curl when present, else GNU wget, else python3.
 http_get() { # http_get <url> [header]  -> body on stdout
   local url="$1" hdr="${2:-}"
   if command -v curl >/dev/null 2>&1; then
     if [ -n "$hdr" ]; then curl -sS -m 40 -H "$hdr" "$url"; else curl -sS -m 40 "$url"; fi
-  else
+  elif command -v wget >/dev/null 2>&1; then
     if [ -n "$hdr" ]; then wget -qO- -T 40 --header="$hdr" "$url"; else wget -qO- -T 40 "$url"; fi
+  else
+    py_http GET "$url" "$hdr" ""
   fi
 }
 http_post() { # http_post <method> <url> <auth-header> <json-body|empty>
@@ -100,7 +153,7 @@ http_post() { # http_post <method> <url> <auth-header> <json-body|empty>
     else
       curl -sS -m 40 -X "$method" "$url" -H "$auth"
     fi
-  else
+  elif command -v wget >/dev/null 2>&1; then
     # GNU wget 1.19: --post-data cannot be combined with --method; use
     # --body-data for a body, and --method alone for bodyless verbs.
     if [ -n "$body" ]; then
@@ -109,14 +162,18 @@ http_post() { # http_post <method> <url> <auth-header> <json-body|empty>
     else
       wget -qO- -T 40 --method="$method" --header="$auth" "$url"
     fi
+  else
+    py_http "$method" "$url" "$auth" "$body"
   fi
 }
 http_download() { # http_download <url> <outfile>
   local url="$1" out="$2"
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL -m 240 -o "$out" "$url"
-  else
+  elif command -v wget >/dev/null 2>&1; then
     wget -q -T 240 -O "$out" "$url"
+  else
+    py_http GET "$url" "" "" "$out"
   fi
 }
 
