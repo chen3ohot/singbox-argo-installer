@@ -508,7 +508,7 @@ install_singbox() {
   tar -xzf "$tmp/$asset" -C "$tmp" || { rm -rf "$tmp"; die "failed to extract sing-box"; }
   found="$(find "$tmp" -type f -name sing-box | head -n1)"
   [ -n "$found" ] || { rm -rf "$tmp"; die "sing-box binary not found in archive"; }
-  install -m 0755 "$found" "$SB_BIN"
+  install -m 0755 "$found" "$SB_BIN" 2>/dev/null || { cp "$found" "$SB_BIN" && chmod_fix 0755 "$SB_BIN"; }
   rm -rf "$tmp"
   "$SB_BIN" version | head -n1
 }
@@ -565,7 +565,7 @@ PYZ
   fi
   found="$(find "$tmp" -type f -name xray | head -n1)"
   [ -n "$found" ] || { rm -rf "$tmp"; die "xray binary not found in archive"; }
-  install -m 0755 "$found" "$XRAY_BIN"
+  install -m 0755 "$found" "$XRAY_BIN" 2>/dev/null || { cp "$found" "$XRAY_BIN" && chmod_fix 0755 "$XRAY_BIN"; }
   rm -rf "$tmp"
   "$XRAY_BIN" version | head -n1
 }
