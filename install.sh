@@ -137,9 +137,9 @@ def fetch(url, method, b, hdr, depth=0):
     for l in hlines[1:]:
         k, _, v = l.partition(b":")
         hdrs[k.strip().lower()] = v.strip()
-    if status in (301, 302, 303, 307, 308) and "location" in hdrs and depth < 5:
+    if status in (301, 302, 303, 307, 308) and b"location" in hdrs and depth < 5:
         s.close()
-        loc = hdrs["location"].decode("latin1")
+        loc = hdrs[b"location"].decode("latin1")
         if loc.startswith("/"):
             loc = u.scheme + "://" + host + loc
         return fetch(loc, "GET" if status in (301, 302, 303) else method,
