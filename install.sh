@@ -1,0 +1,436 @@
+#!/usr/bin/env bash
+# sing-box (VLESS+WS) + Cloudflare Tunnel (Argo) fleet installer
+#
+# One-liner:
+#   curl -fsSL <raw-url> | sudo bash -s -- --host hk1.<zone> --token-file /tmp/cf-token
+#
+# No credentials live in this file. Pass a Cloudflare API token limited to
+#   - Cloudflare Tunnel Write / Read   (account a27087644a34dc4a9aa9d1cf740f1e7e)
+#   - DNS Write / Read                 (zone 11131311.xyz only)
+# via --token-file (mode 600) or --token. The token is used only for the
+# Cloudflare API calls in this script.
+#
+# A host only needs: bash, curl, tar/gzip, sed/awk (no python required).
+set -eu
+
+SINGBOX_VERSION_DEFAULT="1.11.9"
+CF_API="https://api.cloudflare.com/client/v4"
+CF_ACCOUNT_DEFAULT="a27087644a34dc4a9aa9d1cf740f1e7e"
+
+HOST=""
+TOKEN=""
+TOKEN_FILE=""
+PORT=""
+UUID=""
+WS_PATH=""
+ZONE_ID=""
+ACCOUNT_ID="$CF_ACCOUNT_DEFAULT"
+SINGBOX_VERSION="$SINGBOX_VERSION_DEFAULT"
+UNINSTALL=0
+DELETE_TUNNEL=0
+DRY_RUN=0
+
+usage() {
+  cat <<'EOF'
+Usage: install.sh --host <fqdn> (--token <cf-token> | --token-file <file>) [options]
+
+  --host <fqdn>          hostname to publish (e.g. hk1.11131311.xyz)
+  --token <t>            Cloudflare API token (Tunnel Write + DNS Write)
+  --token-file <file>    file containing the token (preferred: keeps it out of ps)
+  --zone <zone-id>       Cloudflare zone id (default: looked up from --host)
+  --account <account-id> Cloudflare account id (default: built-in)
+  --port <1024-65535>    local sing-box port (default: random free high port)
+  --uuid <uuid>          VLESS UUID (default: random)
+  --path <ws-path>       WebSocket path (default: /<16 hex>)
+  --singbox-version <v>  sing-box version (default 1.11.9; static assets)
+  --uninstall            stop and remove services/config/binaries
+  --delete-tunnel        with --uninstall: also delete the Cloudflare tunnel
+  --dry-run              print planned actions without changing anything
+  -h, --help             show this help
+
+The tunnel, DNS CNAME and ingress are created automatically (one tunnel per host).
+sing-box listens on 127.0.0.1 only; the tunnel is the only way in.
+Autostart: systemd when available, otherwise /usr/local/etc/rc.d (Synology DSM).
+EOF
+}
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+log() { echo "[install] $*"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --host) HOST="${2:-}"; shift 2 ;;
+    --token) TOKEN="${2:-}"; shift 2 ;;
+    --token-file) TOKEN_FILE="${2:-}"; shift 2 ;;
+    --zone) ZONE_ID="${2:-}"; shift 2 ;;
+    --account) ACCOUNT_ID="${2:-}"; shift 2 ;;
+    --port) PORT="${2:-}"; shift 2 ;;
+    --uuid) UUID="${2:-}"; shift 2 ;;
+    --path) WS_PATH="${2:-}"; shift 2 ;;
+    --singbox-version) SINGBOX_VERSION="${2:-}"; shift 2 ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    --delete-tunnel) DELETE_TUNNEL=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) die "unknown argument: $1 (try --help)" ;;
+  esac
+done
+
+[ "$(id -u)" = "0" ] || die "must run as root"
+command -v curl >/dev/null 2>&1 || die "curl is required"
+command -v sed >/dev/null 2>&1 || die "sed is required"
+
+if [ -z "$TOKEN" ] && [ -n "$TOKEN_FILE" ]; then
+  [ -r "$TOKEN_FILE" ] || die "token file not readable: $TOKEN_FILE"
+  TOKEN="$(tr -d ' \r\n' < "$TOKEN_FILE")"
+fi
+[ -n "$TOKEN" ] || die "missing --token or --token-file"
+
+ARCH_RAW="$(uname -m)"
+case "$ARCH_RAW" in
+  x86_64|amd64)        SB_ARCH="amd64";  CF_ARCH="amd64" ;;
+  aarch64|arm64)       SB_ARCH="arm64";  CF_ARCH="arm64" ;;
+  armv7l|armv7)        SB_ARCH="armv7";  CF_ARCH="arm" ;;
+  armv6l|armv6)        SB_ARCH="armv6";  CF_ARCH="arm" ;;
+  armv5l|armv5)        SB_ARCH="armv5";  CF_ARCH="arm" ;;
+  i386|i686)           SB_ARCH="386";    CF_ARCH="386" ;;
+  *) die "unsupported architecture: $ARCH_RAW" ;;
+esac
+
+BIN_DIR="/usr/local/bin"
+SB_BIN="$BIN_DIR/sing-box"
+CF_BIN="$BIN_DIR/cloudflared"
+ETC_DIR="/usr/local/etc/singbox-argo"
+SB_CONF="$ETC_DIR/sing-box.json"
+STATE_DIR="/var/lib/singbox-argo"
+TUNNEL_TOKEN_FILE="$ETC_DIR/tunnel.token"
+META_FILE="$STATE_DIR/meta.env"
+LOG_DIR="/var/log/singbox-argo"
+
+SAFE_HOST="$(printf '%s' "${HOST:-argo}" | tr -cd 'A-Za-z0-9.-' | tr '.' '-')"
+SB_SERVICE="sing-box-argo"
+CF_SERVICE="cloudflared-${SAFE_HOST}"
+
+# ---------------- uninstall ----------------
+if [ "$UNINSTALL" = "1" ]; then
+  log "uninstalling (host=${HOST:-from $META_FILE})"
+  if [ -f "$META_FILE" ]; then
+    . "$META_FILE"
+    [ -n "$HOST" ] || HOST="${META_HOST:-}"
+  fi
+  if [ "$DRY_RUN" = "1" ]; then
+    log "dry-run: would stop/remove services and files"
+    exit 0
+  fi
+  if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl disable --now "$SB_SERVICE" >/dev/null 2>&1 || true
+    systemctl disable --now "$CF_SERVICE" >/dev/null 2>&1 || true
+    rm -f "/etc/systemd/system/${SB_SERVICE}.service" "/etc/systemd/system/${CF_SERVICE}.service"
+    systemctl daemon-reload 2>/dev/null || true
+  else
+    for f in "/usr/local/etc/rc.d/${SB_SERVICE}.sh" "/usr/local/etc/rc.d/${CF_SERVICE}.sh"; do
+      [ -x "$f" ] && "$f" stop >/dev/null 2>&1 || true
+      rm -f "$f"
+    done
+  fi
+  pkill -f "$SB_BIN" 2>/dev/null || true
+  pkill -f "cloudflared.*--token-file $TUNNEL_TOKEN_FILE" 2>/dev/null || pkill -f "cloudflared.*tunnel" 2>/dev/null || true
+  if [ "$DELETE_TUNNEL" = "1" ] && [ -n "${TUNNEL_ID:-}" ] && [ -n "$ACCOUNT_ID" ]; then
+    api DELETE "/accounts/$ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID" >/dev/null 2>&1 || true
+    log "tunnel $TUNNEL_ID delete requested"
+  fi
+  rm -rf "$ETC_DIR" "$STATE_DIR" "$LOG_DIR"
+  rm -f "$SB_BIN"
+  log "uninstalled (cloudflared binary kept, shared with other services)"
+  exit 0
+fi
+
+[ -n "$HOST" ] || die "missing --host <fqdn>"
+case "$HOST" in
+  *.*) ;;
+  *) die "--host must be a fully qualified hostname" ;;
+esac
+
+if [ "$DRY_RUN" = "1" ]; then
+  log "dry-run: host=$HOST arch=$ARCH_RAW sing-box=$SINGBOX_VERSION port=${PORT:-random} path=${WS_PATH:-random}"
+  log "dry-run: would create tunnel ($HOST), CNAME ($HOST -> <tid>.cfargotunnel.com, proxied), ingress http://127.0.0.1:<port>"
+  log "dry-run: would install sing-box (VLESS+WS, 127.0.0.1:<port>) + cloudflared and enable autostart"
+  exit 0
+fi
+
+# ---------------- json helpers (no python) ----------------
+jget() {
+  printf '%s' "$1" | tr -d '\n' | sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1
+}
+jok() {
+  printf '%s' "$1" | grep -q '"success"[[:space:]]*:[[:space:]]*true'
+}
+
+api() {
+  local method="$1" path="$2" body="${3:-}"
+  if [ -n "$body" ]; then
+    curl -sS -m 40 -X "$method" "$CF_API$path" \
+      -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" --data "$body"
+  else
+    curl -sS -m 40 -X "$method" "$CF_API$path" -H "Authorization: Bearer $TOKEN"
+  fi
+}
+
+# ---------------- resolve zone ----------------
+if [ -z "$ZONE_ID" ]; then
+  zl="$(api GET "/zones?per_page=100")"
+  jok "$zl" || { echo "$zl" >&2; die "failed to list zones (token needs Zone Read or pass --zone)"; }
+  ZONE_ID="$(printf '%s' "$zl" | tr '{' '\n' | awk -v host="$HOST" '
+    /"name"/ { n=$0; sub(/.*"name"[[:space:]]*:[[:space:]]*"/,"",n); sub(/".*/,"",n); name=n }
+    /"id"/ { i=$0; sub(/.*"id"[[:space:]]*:[[:space:]]*"/,"",i); sub(/".*/,"",i); id=i }
+    name!="" && id!="" {
+      if (host==name || substr(host, length(host)-length(name)) == "." name) {
+        if (length(name) > bestlen) { bestlen=length(name); best=id }
+      }
+      name=""; id=""
+    }
+    END{ if (best!="") print best }')"
+fi
+[ -n "$ZONE_ID" ] || die "could not resolve zone for $HOST; pass --zone"
+
+# ---------------- port ----------------/uuid/path ----------------
+if [ -z "$PORT" ]; then
+  PORT="$(awk 'BEGIN{srand(); printf "%d", 20000+int(rand()*40000)}')"
+fi
+case "$PORT" in ''|*[!0-9]*) die "bad --port: $PORT" ;; esac
+[ "$PORT" -ge 1024 ] && [ "$PORT" -le 65535 ] || die "port out of range: $PORT"
+
+if [ -z "$UUID" ]; then
+  UUID="$(awk 'BEGIN{srand(); printf "%04x%04x-%04x-4%03x-%04x-%04x%04x%04x", int(rand()*65536), int(rand()*65536), int(rand()*65536), int(rand()*4096), int(rand()*16384)+32768, int(rand()*65536), int(rand()*65536), int(rand()*65536)}')"
+fi
+if [ -z "$WS_PATH" ]; then
+  WS_PATH="/$(awk 'BEGIN{srand(); printf "%08x%08x", int(rand()*4294967295), int(rand()*4294967295)}')"
+fi
+
+log "host=$HOST zone=$ZONE_ID account=$ACCOUNT_ID arch=$SB_ARCH port=$PORT sing-box=$SINGBOX_VERSION"
+
+# ---------------- binaries ----------------
+mkdir -p "$BIN_DIR" "$ETC_DIR" "$STATE_DIR" "$LOG_DIR"
+
+install_singbox() {
+  if [ -x "$SB_BIN" ] && "$SB_BIN" version 2>/dev/null | grep -q " $SINGBOX_VERSION "; then
+    log "sing-box $SINGBOX_VERSION already present"
+    return 0
+  fi
+  tmp="$(mktemp -d)"
+  asset="sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}.tar.gz"
+  url="https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/${asset}"
+  log "downloading $asset"
+  if ! curl -fsSL -m 240 -o "$tmp/$asset" "$url"; then
+    rm -rf "$tmp"; die "failed to download sing-box ($url)"
+  fi
+  tar -xzf "$tmp/$asset" -C "$tmp" || { rm -rf "$tmp"; die "failed to extract sing-box"; }
+  found="$(find "$tmp" -type f -name sing-box | head -n1)"
+  [ -n "$found" ] || { rm -rf "$tmp"; die "sing-box binary not found in archive"; }
+  install -m 0755 "$found" "$SB_BIN"
+  rm -rf "$tmp"
+  "$SB_BIN" version | head -n1
+}
+
+install_cloudflared() {
+  if [ -x "$CF_BIN" ] && "$CF_BIN" --version >/dev/null 2>&1; then
+    log "cloudflared already present: $("$CF_BIN" --version 2>/dev/null | head -n1)"
+    return 0
+  fi
+  url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}"
+  log "downloading cloudflared ($CF_ARCH)"
+  if ! curl -fsSL -m 240 -o "$CF_BIN.tmp" "$url"; then
+    rm -f "$CF_BIN.tmp"; die "failed to download cloudflared ($url)"
+  fi
+  chmod 0755 "$CF_BIN.tmp"; mv "$CF_BIN.tmp" "$CF_BIN"
+  "$CF_BIN" --version | head -n1
+}
+
+install_singbox
+install_cloudflared
+
+# ---------------- sing-box config ----------------
+cat > "$SB_CONF" <<JSON
+{
+  "log": {"level": "warn"},
+  "inbounds": [{
+    "type": "vless",
+    "tag": "vless-in",
+    "listen": "127.0.0.1",
+    "listen_port": $PORT,
+    "users": [{"uuid": "$UUID"}],
+    "transport": {"type": "ws", "path": "$WS_PATH"}
+  }],
+  "outbounds": [{"type": "direct", "tag": "direct"}]
+}
+JSON
+chmod 600 "$SB_CONF"
+"$SB_BIN" check -c "$SB_CONF" || die "sing-box config check failed"
+
+# ---------------- cloudflare tunnel ----------------
+meta_get() { [ -f "$META_FILE" ] && sed -n "s/^$1=//p" "$META_FILE" | head -n1 || true; }
+
+TUNNEL_ID="$(meta_get TUNNEL_ID)"
+if [ -z "$TUNNEL_ID" ]; then
+  log "creating tunnel '$HOST'"
+  resp="$(api POST "/accounts/$ACCOUNT_ID/cfd_tunnel" "{\"name\":\"$HOST\",\"config_src\":\"cloudflare\"}")"
+  if jok "$resp"; then
+    TUNNEL_ID="$(jget "$resp" "id")"
+  else
+    list="$(api GET "/accounts/$ACCOUNT_ID/cfd_tunnel?is_deleted=false&per_page=100")"
+    TUNNEL_ID="$(printf '%s' "$list" | tr '{' '\n' | awk -v host="$HOST" '
+      /"name"/ { n=$0; sub(/.*"name"[[:space:]]*:[[:space:]]*"/,"",n); sub(/".*/,"",n); name=n }
+      /"id"/ { i=$0; sub(/.*"id"[[:space:]]*:[[:space:]]*"/,"",i); sub(/".*/,"",i); id=i }
+      name==host && id!="" { print id; exit }')"
+    [ -n "$TUNNEL_ID" ] || { echo "$resp" >&2; die "tunnel creation failed"; }
+    log "reusing existing tunnel $TUNNEL_ID"
+  fi
+  [ -n "$TUNNEL_ID" ] || { echo "$resp" >&2; die "tunnel creation returned no id"; }
+fi
+
+if [ ! -s "$TUNNEL_TOKEN_FILE" ]; then
+  ttok="$(api GET "/accounts/$ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/token")"
+  jok "$ttok" || { echo "$ttok" >&2; die "failed to fetch tunnel token"; }
+  val="$(jget "$ttok" "value")"
+  [ -n "$val" ] || { echo "$ttok" >&2; die "tunnel token empty"; }
+  printf '%s' "$val" > "$TUNNEL_TOKEN_FILE"; chmod 600 "$TUNNEL_TOKEN_FILE"
+fi
+
+log "configuring ingress $HOST -> http://127.0.0.1:$PORT"
+ing="$(api PUT "/accounts/$ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/configurations" \
+  "{\"config\":{\"ingress\":[{\"hostname\":\"$HOST\",\"service\":\"http://127.0.0.1:$PORT\"},{\"service\":\"http_status:404\"}]}}")"
+jok "$ing" || { echo "$ing" >&2; die "ingress update failed"; }
+
+log "DNS CNAME $HOST -> $TUNNEL_ID.cfargotunnel.com (proxied)"
+dns="$(api POST "/zones/$ZONE_ID/dns_records" \
+  "{\"type\":\"CNAME\",\"name\":\"$HOST\",\"content\":\"$TUNNEL_ID.cfargotunnel.com\",\"proxied\":true,\"ttl\":1}")"
+if ! jok "$dns"; then
+  existing="$(api GET "/zones/$ZONE_ID/dns_records?name=$HOST&per_page=20")"
+  rid="$(printf '%s' "$existing" | tr '{' '\n' | awk '/"id"/ { i=$0; sub(/.*"id"[[:space:]]*:[[:space:]]*"/,"",i); sub(/".*/,"",i); if (i ~ /^[0-9a-f]{32}$/) { print i; exit } }')"
+  if [ -n "$rid" ]; then
+    dns="$(api PATCH "/zones/$ZONE_ID/dns_records/$rid" \
+      "{\"type\":\"CNAME\",\"name\":\"$HOST\",\"content\":\"$TUNNEL_ID.cfargotunnel.com\",\"proxied\":true,\"ttl\":1}")"
+  fi
+fi
+jok "$dns" || { echo "$dns" >&2; die "DNS update failed"; }
+
+printf 'TUNNEL_ID=%s\nMETA_HOST=%s\nPORT=%s\nUUID=%s\nWS_PATH=%s\nZONE_ID=%s\nACCOUNT_ID=%s\n' \
+  "$TUNNEL_ID" "$HOST" "$PORT" "$UUID" "$WS_PATH" "$ZONE_ID" "$ACCOUNT_ID" > "$META_FILE"
+chmod 600 "$META_FILE"
+
+# ---------------- autostart ----------------
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+  cat > "/etc/systemd/system/${SB_SERVICE}.service" <<UNIT
+[Unit]
+Description=sing-box (VLESS+WS) for $HOST
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=$SB_BIN run -c $SB_CONF
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+  cat > "/etc/systemd/system/${CF_SERVICE}.service" <<UNIT
+[Unit]
+Description=Cloudflare Tunnel $HOST (Argo)
+After=network-online.target ${SB_SERVICE}.service
+Wants=network-online.target
+
+[Service]
+ExecStart=$CF_BIN tunnel --no-autoupdate --protocol http2 run --token-file $TUNNEL_TOKEN_FILE
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+  systemctl daemon-reload
+  systemctl enable --now "$SB_SERVICE" >/dev/null
+  systemctl enable --now "$CF_SERVICE" >/dev/null
+  log "systemd services enabled and started"
+else
+  RCD="/usr/local/etc/rc.d"
+  mkdir -p "$RCD"
+
+  cat > "$RCD/${SB_SERVICE}.sh" <<RCD
+#!/bin/sh
+BIN=$SB_BIN
+CONF=$SB_CONF
+PID=/var/run/${SB_SERVICE}.pid
+LOG=$LOG_DIR/sing-box.log
+is_running() { [ -s "\$PID" ] && kill -0 "\$(cat \$PID)" 2>/dev/null; }
+start() {
+  is_running && return 0
+  nohup "\$BIN" run -c "\$CONF" >>"\$LOG" 2>&1 &
+  echo \$! > "\$PID"
+}
+stop() { is_running && kill "\$(cat \$PID)" 2>/dev/null; rm -f "\$PID"; }
+case "\$1" in
+  start) start ;;
+  stop) stop ;;
+  restart) stop; sleep 1; start ;;
+  status) is_running && echo running || echo stopped ;;
+  *) start ;;
+esac
+RCD
+  chmod 0755 "$RCD/${SB_SERVICE}.sh"
+
+  cat > "$RCD/${CF_SERVICE}.sh" <<RCD
+#!/bin/sh
+BIN=$CF_BIN
+TOK=$TUNNEL_TOKEN_FILE
+PID=/var/run/${CF_SERVICE}.pid
+LOG=$LOG_DIR/cloudflared.log
+is_running() { [ -s "\$PID" ] && kill -0 "\$(cat \$PID)" 2>/dev/null; }
+start() {
+  is_running && return 0
+  nohup "\$BIN" tunnel --no-autoupdate --protocol http2 run --token-file "\$TOK" >>"\$LOG" 2>&1 &
+  echo \$! > "\$PID"
+}
+stop() { is_running && kill "\$(cat \$PID)" 2>/dev/null; rm -f "\$PID"; }
+case "\$1" in
+  start) start ;;
+  stop) stop ;;
+  restart) stop; sleep 1; start ;;
+  status) is_running && echo running || echo stopped ;;
+  *) start ;;
+esac
+RCD
+  chmod 0755 "$RCD/${CF_SERVICE}.sh"
+  "$RCD/${SB_SERVICE}.sh" start
+  sleep 1
+  "$RCD/${CF_SERVICE}.sh" start
+  log "rc.d services started"
+fi
+
+# ---------------- verify ----------------
+sleep 3
+LISTEN=0
+if command -v ss >/dev/null 2>&1; then
+  ss -ltn 2>/dev/null | grep -q ":$PORT " && LISTEN=1
+elif [ -r /proc/net/tcp ]; then
+  hexport="$(awk -v p="$PORT" 'BEGIN{printf "%04X", p}')"
+  grep -qi ":$hexport " /proc/net/tcp 2>/dev/null && LISTEN=1
+fi
+[ "$LISTEN" = "1" ] && log "local port $PORT listening" || log "WARN: port $PORT not seen listening"
+
+cat <<EOF
+
+==== sing-box + Argo ready ====
+host:     $HOST
+port:     $PORT (bound to 127.0.0.1, exposed only through Cloudflare Tunnel)
+uuid:     $UUID
+ws path:  $WS_PATH
+
+Client URI:
+vless://$UUID@$HOST:443?encryption=none&security=tls&type=ws&host=$HOST&path=$WS_PATH&sni=$HOST
+
+Tunnel ID: $TUNNEL_ID
+Uninstall: curl -fsSL <this-script> | sudo bash -s -- --host $HOST --token-file <file> --uninstall
+EOF
