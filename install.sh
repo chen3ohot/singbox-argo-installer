@@ -263,7 +263,7 @@ http_post() { # http_post <method> <url> <auth-header> <json-body|empty>
     py_http "$method" "$url" "$auth" "$body"
   fi
 }
-http_download() { # http_download <url> <outfile>
+http_download_one() { # single attempt
   local url="$1" out="$2"
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL -m 240 -o "$out" "$url"
@@ -272,6 +272,28 @@ http_download() { # http_download <url> <outfile>
   else
     py_http GET "$url" "" "" "$out"
   fi
+}
+
+# GitHub release downloads are reset/blocked on some hosts (CN ISPs). Fall back
+# to public GitHub mirrors that serve the same bytes (verified: sha256 identical).
+http_download() { # http_download <url> <outfile>
+  local url="$1" out="$2"
+  local m url_m
+  if http_download_one "$url" "$out" && [ -s "$out" ]; then
+    return 0
+  fi
+  case "$url" in
+    https://github.com/*|https://raw.githubusercontent.com/*)
+      for m in "https://gh-proxy.com/" "https://ghproxy.net/"; do
+        url_m="${m}${url}"
+        log "retrying via mirror: $m"
+        if http_download_one "$url_m" "$out" && [ -s "$out" ]; then
+          return 0
+        fi
+      done
+      ;;
+  esac
+  return 1
 }
 
 if [ -z "$TOKEN" ] && [ -n "$TOKEN_FILE" ]; then
