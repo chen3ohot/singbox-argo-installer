@@ -189,7 +189,7 @@ case "$ARCH_RAW" in
   aarch64|arm64)       SB_ARCH="arm64";  CF_ARCH="arm64" ;;
   armv7l|armv7)        SB_ARCH="armv7";  CF_ARCH="arm" ;;
   armv6l|armv6)        SB_ARCH="armv6";  CF_ARCH="arm" ;;
-  armv5l|armv5)        SB_ARCH="armv5";  CF_ARCH="arm" ;;
+  armv5tel|armv5l|armv5) SB_ARCH="armv5";  CF_ARCH="arm" ;;
   i386|i686)           SB_ARCH="386";    CF_ARCH="386" ;;
   *) die "unsupported architecture: $ARCH_RAW" ;;
 esac
