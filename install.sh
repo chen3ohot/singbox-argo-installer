@@ -94,53 +94,67 @@ py_http() {
   # py_http <GET|POST|PUT|PATCH|DELETE> <url> <header-line> <body|""> [outfile]
   local method="$1" url="$2" hdr="$3" body="${4:-}" out="${5:-}"
   local py=""
-  for c in python3 /usr/local/bin/python3 /usr/bin/python3 /opt/bin/python3 python; do
-    if command -v "$c" >/dev/null 2>&1; then
-      # must be python3 (python2 has no urllib.request.request method kwarg)
-      case "$c" in python) continue ;; esac
-      py="$c"; break
-    fi
+  for c in python3 /usr/local/bin/python3 /usr/bin/python3 /opt/bin/python3; do
+    if command -v "$c" >/dev/null 2>&1; then py="$c"; break; fi
   done
   [ -n "$py" ] || { echo "no python3 found" >&2; return 1; }
   "$py" - "$method" "$url" "$hdr" "$body" "$out" <<'PYEOF'
-import sys, urllib.parse
+import sys, socket, ssl
+try:
+    import urllib.parse as up
+except ImportError:
+    import urlparse as up
 method, url, hdr, body, out = sys.argv[1:6]
-kw = {"timeout": 40}
-try:
-    import http.client, inspect
-    if "syno_bypass_synoproxy" in inspect.signature(http.client.HTTPConnection.__init__).parameters:
-        kw["syno_bypass_synoproxy"] = True
-except Exception:
-    pass
-import urllib.request
-req = urllib.request.Request(url, data=body.encode() if body else None, method=method)
+u = up.urlsplit(url)
+host = u.hostname
+port = u.port or (443 if u.scheme == "https" else 80)
+path = (u.path or "/") + ("?" + u.query if u.query else "")
+b = body.encode() if body else b""
+lines = [method + " " + path + " HTTP/1.1", "Host: " + host,
+         "User-Agent: curl/8.0", "Accept: */*", "Connection: close"]
 if hdr:
-    k, _, v = hdr.partition(":")
-    req.add_header(k.strip(), v.strip())
+    lines.append(hdr)
 if body:
-    req.add_header("Content-Type", "application/json")
-# urllib.request.urlopen has no syno kwarg: use Request with a custom opener that
-# constructs HTTPSConnection passing the kwarg through a patched HTTPSHandler
+    lines.append("Content-Type: application/json")
+    lines.append("Content-Length: %d" % len(b))
+req = ("\r\n".join(lines) + "\r\n\r\n").encode() + b
+s = socket.create_connection((host, port), timeout=40)
+if u.scheme == "https":
+    s = ssl.create_default_context().wrap_socket(s, server_hostname=host)
+s.sendall(req)
+data = b""
+while True:
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    data += chunk
+s.close()
+head, sep, payload = data.partition(b"\r\n\r\n")
 try:
-    import http.client, inspect
-    if "syno_bypass_synoproxy" in inspect.signature(http.client.HTTPConnection.__init__).parameters:
-        orig = http.client.HTTPSConnection
-        class H(orig):
-            def __init__(self, *a, **k):
-                k["syno_bypass_synoproxy"] = True
-                super().__init__(*a, **k)
-        http.client.HTTPSConnection = H
+    status = int(head.split(b" ")[1])
 except Exception:
-    pass
-try:
-    with urllib.request.urlopen(req, timeout=40) as r:
-        data = r.read()
-    if out:
-        open(out, "wb").write(data)
-    else:
-        sys.stdout.buffer.write(data)
-except Exception as e:
-    sys.stderr.write("%s\n" % e); sys.exit(1)
+    sys.stderr.write("bad response: %r\n" % data[:120]); sys.exit(1)
+if b"chunked" in head.lower():
+    dec = b""
+    rest = payload
+    while rest:
+        line, _, rest = rest.partition(b"\r\n")
+        try:
+            n = int(line.split(b";")[0].strip(), 16)
+        except Exception:
+            break
+        if n == 0:
+            break
+        dec += rest[:n]
+        rest = rest[n + 2:]
+    payload = dec
+if status >= 400:
+    sys.stderr.write("HTTP %d: %s\n" % (status, payload[:300].decode("utf-8", "ignore")))
+    sys.exit(1)
+if out:
+    open(out, "wb").write(payload)
+else:
+    sys.stdout.buffer.write(payload)
 PYEOF
 }
 
