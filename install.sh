@@ -30,7 +30,10 @@ UNINSTALL=0
 DELETE_TUNNEL=0
 DRY_RUN=0
 BACKEND="auto"
-XRAY_VERSION_DEFAULT="26.12.22"
+# xray-core builds after ~1.8.x are compiled with Go >= 1.23 and call accept4(2)
+# again, which crashes the inbound on Linux < 2.6.36. Pin 1.8.10 (go1.22.1) for
+# the legacy-kernel backend; override with --xray-version.
+XRAY_VERSION_DEFAULT="1.8.10"
 
 usage() {
   cat <<'EOF'
@@ -46,9 +49,10 @@ Usage: install.sh --host <fqdn> (--token <cf-token> | --token-file <file>) [opti
   --path <ws-path>       WebSocket path (default: /<16 hex>)
   --singbox-version <v>  sing-box version (default 1.11.9; static assets)
   --backend <b>          proxy backend: auto (default), singbox, xray.
-                         auto picks xray on kernels older than 2.6.36 because
-                         sing-box calls accept4(), which those kernels lack
-                         (e.g. DSM 6 on armv5/2.6.32).
+                       auto picks xray on kernels older than 2.6.36 because
+                       sing-box calls accept4(), which those kernels lack
+                       (e.g. DSM 6 on armv5/2.6.32).
+  --xray-version <v>    xray-core version for the xray backend (default 1.8.10)
   --uninstall            stop and remove services/config/binaries
   --delete-tunnel        with --uninstall: also delete the Cloudflare tunnel
   --dry-run              print planned actions without changing anything
@@ -75,6 +79,7 @@ while [ $# -gt 0 ]; do
     --path) WS_PATH="${2:-}"; shift 2 ;;
     --singbox-version) SINGBOX_VERSION="${2:-}"; shift 2 ;;
     --backend) BACKEND="${2:-}"; shift 2 ;;
+    --xray-version) XRAY_VERSION_DEFAULT="${2:-}"; shift 2 ;;
     --uninstall) UNINSTALL=1; shift ;;
     --delete-tunnel) DELETE_TUNNEL=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -466,8 +471,8 @@ install_cloudflared() {
 }
 
 install_xray() {
-  if [ -x "$XRAY_BIN" ] && "$XRAY_BIN" version 2>/dev/null | grep -q "Xray"; then
-    log "xray already present: $("$XRAY_BIN" version 2>/dev/null | head -n1)"
+  if [ -x "$XRAY_BIN" ] && "$XRAY_BIN" version 2>/dev/null | grep -q "Xray $XRAY_VERSION_DEFAULT "; then
+    log "xray $XRAY_VERSION_DEFAULT already present"
     return 0
   fi
   # xray-core release asset names: Xray-linux-64 (amd64), -arm64-v8a, -arm32-v7a,
