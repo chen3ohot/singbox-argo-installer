@@ -77,8 +77,48 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$(id -u)" = "0" ] || die "must run as root"
-command -v curl >/dev/null 2>&1 || die "curl is required"
 command -v sed >/dev/null 2>&1 || die "sed is required"
+if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+  die "need curl or wget (neither is installed)"
+fi
+
+# HTTP helpers: curl when present, otherwise GNU wget (DSM 6/7 ship wget even
+# when curl is missing; busybox wget has no --header, so we require GNU wget).
+http_get() { # http_get <url> [header]  -> body on stdout
+  local url="$1" hdr="${2:-}"
+  if command -v curl >/dev/null 2>&1; then
+    if [ -n "$hdr" ]; then curl -sS -m 40 -H "$hdr" "$url"; else curl -sS -m 40 "$url"; fi
+  else
+    if [ -n "$hdr" ]; then wget -qO- -T 40 --header="$hdr" "$url"; else wget -qO- -T 40 "$url"; fi
+  fi
+}
+http_post() { # http_post <method> <url> <auth-header> <json-body|empty>
+  local method="$1" url="$2" auth="$3" body="${4:-}"
+  if command -v curl >/dev/null 2>&1; then
+    if [ -n "$body" ]; then
+      curl -sS -m 40 -X "$method" "$url" -H "$auth" -H "Content-Type: application/json" --data "$body"
+    else
+      curl -sS -m 40 -X "$method" "$url" -H "$auth"
+    fi
+  else
+    # GNU wget 1.19: --post-data cannot be combined with --method; use
+    # --body-data for a body, and --method alone for bodyless verbs.
+    if [ -n "$body" ]; then
+      wget -qO- -T 40 --method="$method" --header="$auth" \
+        --header="Content-Type: application/json" --body-data="$body" "$url"
+    else
+      wget -qO- -T 40 --method="$method" --header="$auth" "$url"
+    fi
+  fi
+}
+http_download() { # http_download <url> <outfile>
+  local url="$1" out="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL -m 240 -o "$out" "$url"
+  else
+    wget -q -T 240 -O "$out" "$url"
+  fi
+}
 
 if [ -z "$TOKEN" ] && [ -n "$TOKEN_FILE" ]; then
   [ -r "$TOKEN_FILE" ] || die "token file not readable: $TOKEN_FILE"
@@ -168,12 +208,7 @@ jok() {
 
 api() {
   local method="$1" path="$2" body="${3:-}"
-  if [ -n "$body" ]; then
-    curl -sS -m 40 -X "$method" "$CF_API$path" \
-      -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" --data "$body"
-  else
-    curl -sS -m 40 -X "$method" "$CF_API$path" -H "Authorization: Bearer $TOKEN"
-  fi
+  http_post "$method" "$CF_API$path" "Authorization: Bearer $TOKEN" "$body"
 }
 
 # ---------------- resolve zone ----------------
@@ -221,7 +256,7 @@ install_singbox() {
   asset="sing-box-${SINGBOX_VERSION}-linux-${SB_ARCH}.tar.gz"
   url="https://github.com/SagerNet/sing-box/releases/download/v${SINGBOX_VERSION}/${asset}"
   log "downloading $asset"
-  if ! curl -fsSL -m 240 -o "$tmp/$asset" "$url"; then
+  if ! http_download "$url" "$tmp/$asset"; then
     rm -rf "$tmp"; die "failed to download sing-box ($url)"
   fi
   tar -xzf "$tmp/$asset" -C "$tmp" || { rm -rf "$tmp"; die "failed to extract sing-box"; }
@@ -239,7 +274,7 @@ install_cloudflared() {
   fi
   url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH}"
   log "downloading cloudflared ($CF_ARCH)"
-  if ! curl -fsSL -m 240 -o "$CF_BIN.tmp" "$url"; then
+  if ! http_download "$url" "$CF_BIN.tmp"; then
     rm -f "$CF_BIN.tmp"; die "failed to download cloudflared ($url)"
   fi
   chmod 0755 "$CF_BIN.tmp"; mv "$CF_BIN.tmp" "$CF_BIN"
