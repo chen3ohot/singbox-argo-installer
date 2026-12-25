@@ -632,11 +632,16 @@ if [ -z "$TUNNEL_ID" ]; then
   if jok "$resp"; then
     TUNNEL_ID="$(jget "$resp" "id")"
   else
-    list="$(api GET "/accounts/$ACCOUNT_ID/cfd_tunnel?is_deleted=false&per_page=100")"
-    TUNNEL_ID="$(printf '%s' "$list" | tr '{' '\n' | awk -v host="$HOST" '
-      /"name"/ { n=$0; sub(/.*"name"[[:space:]]*:[[:space:]]*"/,"",n); sub(/".*/,"",n); name=n }
-      /"id"/ { i=$0; sub(/.*"id"[[:space:]]*:[[:space:]]*"/,"",i); sub(/".*/,"",i); id=i }
-      name==host && id!="" { print id; exit }')"
+    # tunnel names are unique; existing tunnel may sit beyond page 1 (100+)
+    TUNNEL_ID=""
+    for _pg in 1 2 3 4 5; do
+      list="$(api GET "/accounts/$ACCOUNT_ID/cfd_tunnel?is_deleted=false&per_page=100&page=$_pg")"
+      TUNNEL_ID="$(printf '%s' "$list" | tr '{' '\n' | awk -v host="$HOST" '
+        /"name"/ { n=$0; sub(/.*"name"[[:space:]]*:[[:space:]]*"/,"",n); sub(/".*/,"",n); name=n }
+        /"id"/ { i=$0; sub(/.*"id"[[:space:]]*:[[:space:]]*"/,"",i); sub(/".*/,"",i); id=i }
+        name==host && id!="" { print id; exit }')"
+      [ -n "$TUNNEL_ID" ] && break
+    done
     [ -n "$TUNNEL_ID" ] || { echo "$resp" >&2; die "tunnel creation failed"; }
     log "reusing existing tunnel $TUNNEL_ID"
   fi
