@@ -202,9 +202,8 @@ def fetch(url, method, b, hdr, depth=0):
     s.close()
     if f is not None:
         f.close()
-    if status >= 400:
-        sys.stderr.write("HTTP %d\n" % status)
-        sys.exit(1)
+    # NOTE: do not exit non-zero on HTTP >= 400 — the caller parses the JSON
+    # body (curl without -f behaves the same way).
 
 fetch(url, method, b, hdr)
 PYEOF
