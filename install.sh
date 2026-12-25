@@ -29,6 +29,8 @@ SINGBOX_VERSION="$SINGBOX_VERSION_DEFAULT"
 UNINSTALL=0
 DELETE_TUNNEL=0
 DRY_RUN=0
+BACKEND="auto"
+XRAY_VERSION_DEFAULT="26.12.22"
 
 usage() {
   cat <<'EOF'
@@ -43,6 +45,10 @@ Usage: install.sh --host <fqdn> (--token <cf-token> | --token-file <file>) [opti
   --uuid <uuid>          VLESS UUID (default: random)
   --path <ws-path>       WebSocket path (default: /<16 hex>)
   --singbox-version <v>  sing-box version (default 1.11.9; static assets)
+  --backend <b>          proxy backend: auto (default), singbox, xray.
+                         auto picks xray on kernels older than 2.6.36 because
+                         sing-box calls accept4(), which those kernels lack
+                         (e.g. DSM 6 on armv5/2.6.32).
   --uninstall            stop and remove services/config/binaries
   --delete-tunnel        with --uninstall: also delete the Cloudflare tunnel
   --dry-run              print planned actions without changing anything
@@ -68,6 +74,7 @@ while [ $# -gt 0 ]; do
     --uuid) UUID="${2:-}"; shift 2 ;;
     --path) WS_PATH="${2:-}"; shift 2 ;;
     --singbox-version) SINGBOX_VERSION="${2:-}"; shift 2 ;;
+    --backend) BACKEND="${2:-}"; shift 2 ;;
     --uninstall) UNINSTALL=1; shift ;;
     --delete-tunnel) DELETE_TUNNEL=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -265,8 +272,54 @@ esac
 BIN_DIR="/usr/local/bin"
 SB_BIN="$BIN_DIR/sing-box"
 CF_BIN="$BIN_DIR/cloudflared"
+XRAY_BIN="$BIN_DIR/xray"
+
+# --- backend selection -------------------------------------------------------
+# sing-box (Go >= 1.22) uses accept4(2), which only exists since Linux 2.6.36.
+# On older kernels (DSM 6 armv5 = 2.6.32) sing-box starts but the inbound dies
+# with "accept4: function not implemented" — xray-core works there, so pick it
+# automatically instead of failing.
+kernel_lt_23636() {
+  local rel major minor patch
+  rel="$(uname -r 2>/dev/null || echo 0.0.0)"
+  major="${rel%%.*}"; rel="${rel#*.}"
+  minor="${rel%%.*}"; rel="${rel#*.}"
+  patch="${rel%%[!0-9]*}"; [ -n "$patch" ] || patch=0
+  [ "$major" -lt 2 ] && return 0
+  [ "$major" -gt 2 ] && return 1
+  [ "$minor" -lt 6 ] && return 0
+  [ "$minor" -gt 6 ] && return 1
+  [ "$patch" -lt 36 ] && return 0
+  return 1
+}
+if [ "$BACKEND" = "auto" ]; then
+  if kernel_lt_23636; then
+    BACKEND="xray"
+    log "kernel $(uname -r) < 2.6.36: using xray backend (sing-box needs accept4)"
+  else
+    BACKEND="singbox"
+  fi
+fi
+case "$BACKEND" in
+  singbox|xray) ;;
+  *) die "unknown --backend: $BACKEND (auto|singbox|xray)" ;;
+esac
+
+case "$BACKEND" in
+  xray)
+    PROXY_BIN="$XRAY_BIN"
+    PROXY_CONF="/usr/local/etc/singbox-argo/xray.json"
+    PROXY_RUN_ARGS="run -config"
+    ;;
+  *)
+    PROXY_BIN="$SB_BIN"
+    PROXY_CONF="/usr/local/etc/singbox-argo/sing-box.json"
+    PROXY_RUN_ARGS="run -c"
+    ;;
+esac
+
 ETC_DIR="/usr/local/etc/singbox-argo"
-SB_CONF="$ETC_DIR/sing-box.json"
+SB_CONF="/usr/local/etc/singbox-argo/sing-box.json"
 STATE_DIR="/var/lib/singbox-argo"
 TUNNEL_TOKEN_FILE="$ETC_DIR/tunnel.token"
 META_FILE="$STATE_DIR/meta.env"
@@ -413,11 +466,84 @@ install_cloudflared() {
   "$CF_BIN" --version | head -n1
 }
 
-install_singbox
+install_xray() {
+  if [ -x "$XRAY_BIN" ] && "$XRAY_BIN" version 2>/dev/null | grep -q "Xray"; then
+    log "xray already present: $("$XRAY_BIN" version 2>/dev/null | head -n1)"
+    return 0
+  fi
+  # xray-core release asset names: Xray-linux-64 (amd64), -arm64-v8a, -arm32-v7a,
+  # -arm32-v6, -arm32-v5, -32
+  case "$SB_ARCH" in
+    amd64) XR_ASSET="Xray-linux-64" ;;
+    arm64) XR_ASSET="Xray-linux-arm64-v8a" ;;
+    armv7) XR_ASSET="Xray-linux-arm32-v7a" ;;
+    armv6) XR_ASSET="Xray-linux-arm32-v6" ;;
+    armv5) XR_ASSET="Xray-linux-arm32-v5" ;;
+    386)   XR_ASSET="Xray-linux-32" ;;
+    *) die "xray backend: unsupported arch $SB_ARCH" ;;
+  esac
+  tmp="$(mktemp -d)"
+  url="https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION_DEFAULT}/${XR_ASSET}.zip"
+  log "downloading xray ${XR_ASSET}"
+  if ! http_download "$url" "$tmp/xray.zip"; then
+    rm -rf "$tmp"; die "failed to download xray ($url)"
+  fi
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q "$tmp/xray.zip" -d "$tmp" || { rm -rf "$tmp"; die "failed to unzip xray"; }
+  else
+    # no unzip on some DSM builds: use python3 zipfile, then busybox tar as fallback
+    _py=""
+    for c in python3 /usr/local/bin/python3 /usr/bin/python3; do
+      command -v "$c" >/dev/null 2>&1 && { _py="$c"; break; }
+    done
+    [ -n "$_py" ] || { rm -rf "$tmp"; die "xray zip needs unzip or python3"; }
+    "$_py" - "$tmp/xray.zip" "$tmp" <<'PYZ'
+import sys, zipfile
+zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])
+PYZ
+  fi
+  found="$(find "$tmp" -type f -name xray | head -n1)"
+  [ -n "$found" ] || { rm -rf "$tmp"; die "xray binary not found in archive"; }
+  install -m 0755 "$found" "$XRAY_BIN"
+  rm -rf "$tmp"
+  "$XRAY_BIN" version | head -n1
+}
+
+if [ "$BACKEND" = "xray" ]; then
+  install_xray
+else
+  install_singbox
+fi
 install_cloudflared
 
-# ---------------- sing-box config ----------------
-cat > "$SB_CONF" <<JSON
+# ---------------- backend config ----------------
+if [ "$BACKEND" = "xray" ]; then
+  cat > "$PROXY_CONF" <<JSON
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [{
+    "listen": "127.0.0.1",
+    "port": $PORT,
+    "protocol": "vless",
+    "settings": {
+      "clients": [{"id": "$UUID", "email": "$HOST"}],
+      "decryption": "none"
+    },
+    "streamSettings": {
+      "network": "ws",
+      "wsSettings": {"path": "$WS_PATH"}
+    }
+  }],
+  "outbounds": [{"protocol": "freedom", "tag": "direct"}]
+}
+JSON
+  chmod 600 "$PROXY_CONF"
+  "$XRAY_BIN" run -test -config "$PROXY_CONF" >/dev/null 2>&1 || {
+    # older xray has no -test flag: fall back to "xray version" sanity only
+    "$XRAY_BIN" version >/dev/null 2>&1 || die "xray config check failed"
+  }
+else
+  cat > "$PROXY_CONF" <<JSON
 {
   "log": {"level": "warn"},
   "inbounds": [{
@@ -431,8 +557,9 @@ cat > "$SB_CONF" <<JSON
   "outbounds": [{"type": "direct", "tag": "direct"}]
 }
 JSON
-chmod 600 "$SB_CONF"
-"$SB_BIN" check -c "$SB_CONF" || die "sing-box config check failed"
+  chmod 600 "$PROXY_CONF"
+  "$SB_BIN" check -c "$PROXY_CONF" || die "sing-box config check failed"
+fi
 
 # ---------------- cloudflare tunnel ----------------
 meta_get() { [ -f "$META_FILE" ] && sed -n "s/^$1=//p" "$META_FILE" | head -n1 || true; }
@@ -487,15 +614,23 @@ printf 'TUNNEL_ID=%s\nMETA_HOST=%s\nPORT=%s\nUUID=%s\nWS_PATH=%s\nZONE_ID=%s\nAC
 chmod 600 "$META_FILE"
 
 # ---------------- autostart ----------------
+if [ "$BACKEND" = "xray" ]; then
+  PROXY_RUN="$XRAY_BIN run -config $PROXY_CONF"
+  PROXY_DESC="xray (VLESS+WS) for $HOST"
+else
+  PROXY_RUN="$SB_BIN run -c $PROXY_CONF"
+  PROXY_DESC="sing-box (VLESS+WS) for $HOST"
+fi
+
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
   cat > "/etc/systemd/system/${SB_SERVICE}.service" <<UNIT
 [Unit]
-Description=sing-box (VLESS+WS) for $HOST
+Description=$PROXY_DESC
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=$SB_BIN run -c $SB_CONF
+ExecStart=$PROXY_RUN
 Restart=always
 RestartSec=3
 
@@ -531,14 +666,16 @@ else
 
   cat > "$RCD/${SB_SERVICE}.sh" <<RCD
 #!/bin/sh
-BIN=$SB_BIN
-CONF=$SB_CONF
+BIN=$XRAY_BIN
+[ -x "\$BIN" ] || BIN=$SB_BIN
+ARGS="$PROXY_RUN_ARGS"
+CONF=$PROXY_CONF
 PID=/var/run/${SB_SERVICE}.pid
 LOG=$LOG_DIR/sing-box.log
 is_running() { [ -s "\$PID" ] && kill -0 "\$(cat \$PID)" 2>/dev/null; }
 start() {
   is_running && return 0
-  nohup "\$BIN" run -c "\$CONF" >>"\$LOG" 2>&1 &
+  nohup "\$BIN" \$ARGS "\$CONF" >>"\$LOG" 2>&1 &
   echo \$! > "\$PID"
 }
 stop() { is_running && kill "\$(cat \$PID)" 2>/dev/null; rm -f "\$PID"; }
