@@ -78,8 +78,11 @@ done
 
 [ "$(id -u)" = "0" ] || die "must run as root"
 command -v sed >/dev/null 2>&1 || die "sed is required"
-if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1 \
-   && ! command -v python3 >/dev/null 2>&1 && ! command -v python >/dev/null 2>&1; then
+have_http=""
+for c in curl wget python3 /usr/local/bin/python3 /usr/bin/python3; do
+  if command -v "$c" >/dev/null 2>&1; then have_http=1; break; fi
+done
+if [ -z "$have_http" ]; then
   die "need curl, wget or python3 (none is installed)"
 fi
 
@@ -90,8 +93,15 @@ fi
 py_http() {
   # py_http <GET|POST|PUT|PATCH|DELETE> <url> <header-line> <body|""> [outfile]
   local method="$1" url="$2" hdr="$3" body="${4:-}" out="${5:-}"
-  local py="python3"
-  command -v python3 >/dev/null 2>&1 || py="python"
+  local py=""
+  for c in python3 /usr/local/bin/python3 /usr/bin/python3 /opt/bin/python3 python; do
+    if command -v "$c" >/dev/null 2>&1; then
+      # must be python3 (python2 has no urllib.request.request method kwarg)
+      case "$c" in python) continue ;; esac
+      py="$c"; break
+    fi
+  done
+  [ -n "$py" ] || { echo "no python3 found" >&2; return 1; }
   "$py" - "$method" "$url" "$hdr" "$body" "$out" <<'PYEOF'
 import sys, urllib.parse
 method, url, hdr, body, out = sys.argv[1:6]
