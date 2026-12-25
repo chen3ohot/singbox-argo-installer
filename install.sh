@@ -537,10 +537,10 @@ install_xray() {
   else
     # no unzip on some DSM builds: use python3 zipfile, then busybox tar as fallback
     _py=""
-    for c in python3 /usr/local/bin/python3 /usr/bin/python3; do
+    for c in python3 /usr/local/bin/python3 /usr/bin/python3 python2 /usr/bin/python2 /usr/bin/python; do
       command -v "$c" >/dev/null 2>&1 && { _py="$c"; break; }
     done
-    [ -n "$_py" ] || { rm -rf "$tmp"; die "xray zip needs unzip or python3"; }
+    [ -n "$_py" ] || { rm -rf "$tmp"; die "xray zip needs unzip or python"; }
     "$_py" - "$tmp/xray.zip" "$tmp" <<'PYZ'
 import sys, zipfile
 zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])
