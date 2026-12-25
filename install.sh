@@ -105,59 +105,103 @@ try:
 except ImportError:
     import urlparse as up
 method, url, hdr, body, out = sys.argv[1:6]
-u = up.urlsplit(url)
-host = u.hostname
-port = u.port or (443 if u.scheme == "https" else 80)
-path = (u.path or "/") + ("?" + u.query if u.query else "")
 b = body.encode() if body else b""
-lines = [method + " " + path + " HTTP/1.1", "Host: " + host,
-         "User-Agent: curl/8.0", "Accept: */*", "Connection: close"]
-if hdr:
-    lines.append(hdr)
-if body:
-    lines.append("Content-Type: application/json")
-    lines.append("Content-Length: %d" % len(b))
-req = ("\r\n".join(lines) + "\r\n\r\n").encode() + b
-s = socket.create_connection((host, port), timeout=40)
-if u.scheme == "https":
-    s = ssl.create_default_context().wrap_socket(s, server_hostname=host)
-s.sendall(req)
-data = b""
-while True:
-    chunk = s.recv(65536)
-    if not chunk:
-        break
-    data += chunk
-s.close()
-head, sep, payload = data.partition(b"\r\n\r\n")
-try:
-    status = int(head.split(b" ")[1])
-except Exception:
-    sys.stderr.write("bad response: %r\n" % data[:120]); sys.exit(1)
-if b"chunked" in head.lower():
-    dec = b""
-    rest = payload
-    while rest:
-        line, _, rest = rest.partition(b"\r\n")
-        try:
-            n = int(line.split(b";")[0].strip(), 16)
-        except Exception:
+
+def fetch(url, method, b, hdr, depth=0):
+    u = up.urlsplit(url)
+    host = u.hostname
+    port = u.port or (443 if u.scheme == "https" else 80)
+    path = (u.path or "/") + ("?" + u.query if u.query else "")
+    lines = [method + " " + path + " HTTP/1.1", "Host: " + host,
+             "User-Agent: curl/8.0", "Accept: */*", "Connection: close"]
+    if hdr:
+        lines.append(hdr)
+    if b:
+        lines.append("Content-Type: application/json")
+        lines.append("Content-Length: %d" % len(b))
+    req = ("\r\n".join(lines) + "\r\n\r\n").encode() + b
+    s = socket.create_connection((host, port), timeout=40)
+    if u.scheme == "https":
+        s = ssl.create_default_context().wrap_socket(s, server_hostname=host)
+    s.sendall(req)
+    head = b""
+    while b"\r\n\r\n" not in head:
+        c = s.recv(4096)
+        if not c:
             break
-        if n == 0:
-            break
-        dec += rest[:n]
-        rest = rest[n + 2:]
-    payload = dec
-if status >= 400:
-    sys.stderr.write("HTTP %d: %s\n" % (status, payload[:300].decode("utf-8", "ignore")))
-    sys.exit(1)
-if out:
-    open(out, "wb").write(payload)
-else:
-    sys.stdout.buffer.write(payload)
+        head += c
+    hpart, _, rest = head.partition(b"\r\n\r\n")
+    hlines = hpart.split(b"\r\n")
+    status = int(hlines[0].split(b" ")[1])
+    hdrs = {}
+    for l in hlines[1:]:
+        k, _, v = l.partition(b":")
+        hdrs[k.strip().lower()] = v.strip()
+    if status in (301, 302, 303, 307, 308) and "location" in hdrs and depth < 5:
+        s.close()
+        loc = hdrs["location"].decode("latin1")
+        if loc.startswith("/"):
+            loc = u.scheme + "://" + host + loc
+        return fetch(loc, "GET" if status in (301, 302, 303) else method,
+                     b"" if status in (301, 302, 303) else b, hdr, depth + 1)
+    # stream body
+    chunked = b"chunked" in hdrs.get(b"transfer-encoding", b"") or "chunked" in hdrs.get(b"transfer-encoding", b"").decode() if False else False
+    te = hdrs.get(b"transfer-encoding", b"")
+    chunked = b"chunked" in te.lower()
+    clen = hdrs.get(b"content-length")
+    f = open(out, "wb") if out else None
+    buf = bytearray(rest)
+    def emit(x):
+        if f is not None:
+            f.write(x)
+        else:
+            sys.stdout.buffer.write(x)
+    if chunked:
+        # consume chunks from buf
+        while True:
+            while b"\r\n" not in buf:
+                c = s.recv(65536)
+                if not c:
+                    break
+                buf += c
+            if b"\r\n" not in buf:
+                break
+            line, _, rest2 = bytes(buf).partition(b"\r\n")
+            try:
+                n = int(line.split(b";")[0].strip(), 16)
+            except Exception:
+                break
+            if n == 0:
+                break
+            while len(rest2) < n + 2:
+                c = s.recv(65536)
+                if not c:
+                    break
+                rest2 += c
+            emit(rest2[:n])
+            buf = bytearray(rest2[n + 2:])
+    else:
+        total = 0
+        want = int(clen) if clen else None
+        if rest:
+            emit(bytes(rest)); total += len(rest)
+        while True:
+            if want is not None and total >= want:
+                break
+            c = s.recv(65536)
+            if not c:
+                break
+            emit(c); total += len(c)
+    s.close()
+    if f is not None:
+        f.close()
+    if status >= 400:
+        sys.stderr.write("HTTP %d\n" % status)
+        sys.exit(1)
+
+fetch(url, method, b, hdr)
 PYEOF
 }
-
 # HTTP helpers: curl when present, else GNU wget, else python3.
 http_get() { # http_get <url> [header]  -> body on stdout
   local url="$1" hdr="${2:-}"
