@@ -65,6 +65,23 @@ EOF
 }
 
 die() { echo "ERROR: $*" >&2; exit 1; }
+
+# Some DSM builds ship a chmod wrapper that rejects binary files ("is linux
+# mode: Operation not permitted") while the underlying syscall works fine.
+# Fall back to python's os.chmod when chmod fails.
+chmod_fix() {
+  local mode="$1" f="$2"
+  if chmod "$mode" "$f" 2>/dev/null; then return 0; fi
+  local p=""
+  for c in python3 /usr/local/bin/python3 /usr/bin/python3 python2 /usr/bin/python2 /usr/bin/python; do
+    command -v "$c" >/dev/null 2>&1 && { p="$c"; break; }
+  done
+  if [ -n "$p" ]; then
+    "$p" -c 'import os,sys; os.chmod(sys.argv[2], int(sys.argv[1], 8))' "$mode" "$f"
+    return $?
+  fi
+  return 1
+}
 log() { echo "[install] $*"; }
 
 while [ $# -gt 0 ]; do
@@ -506,7 +523,7 @@ install_cloudflared() {
   if ! http_download "$url" "$CF_BIN.tmp"; then
     rm -f "$CF_BIN.tmp"; die "failed to download cloudflared ($url)"
   fi
-  chmod 0755 "$CF_BIN.tmp"; mv "$CF_BIN.tmp" "$CF_BIN"
+  chmod_fix 0755 "$CF_BIN.tmp"; mv "$CF_BIN.tmp" "$CF_BIN"
   "$CF_BIN" --version | head -n1
 }
 
@@ -581,7 +598,7 @@ if [ "$BACKEND" = "xray" ]; then
   "outbounds": [{"protocol": "freedom", "tag": "direct"}]
 }
 JSON
-  chmod 600 "$PROXY_CONF"
+  chmod_fix 600 "$PROXY_CONF"
   "$XRAY_BIN" run -test -config "$PROXY_CONF" >/dev/null 2>&1 || {
     # older xray has no -test flag: fall back to "xray version" sanity only
     "$XRAY_BIN" version >/dev/null 2>&1 || die "xray config check failed"
@@ -601,7 +618,7 @@ else
   "outbounds": [{"type": "direct", "tag": "direct"}]
 }
 JSON
-  chmod 600 "$PROXY_CONF"
+  chmod_fix 600 "$PROXY_CONF"
   "$SB_BIN" check -c "$PROXY_CONF" || die "sing-box config check failed"
 fi
 
@@ -655,7 +672,7 @@ jok "$dns" || { echo "$dns" >&2; die "DNS update failed"; }
 
 printf 'TUNNEL_ID=%s\nMETA_HOST=%s\nPORT=%s\nUUID=%s\nWS_PATH=%s\nZONE_ID=%s\nACCOUNT_ID=%s\n' \
   "$TUNNEL_ID" "$HOST" "$PORT" "$UUID" "$WS_PATH" "$ZONE_ID" "$ACCOUNT_ID" > "$META_FILE"
-chmod 600 "$META_FILE"
+chmod_fix 600 "$META_FILE"
 
 # ---------------- autostart ----------------
 if [ "$BACKEND" = "xray" ]; then
@@ -731,7 +748,7 @@ case "\$1" in
   *) start ;;
 esac
 RCD
-  chmod 0755 "$RCD/${SB_SERVICE}.sh"
+  chmod_fix 0755 "$RCD/${SB_SERVICE}.sh"
 
   cat > "$RCD/${CF_SERVICE}.sh" <<RCD
 #!/bin/sh
@@ -754,7 +771,7 @@ case "\$1" in
   *) start ;;
 esac
 RCD
-  chmod 0755 "$RCD/${CF_SERVICE}.sh"
+  chmod_fix 0755 "$RCD/${CF_SERVICE}.sh"
   # restart (not just start) so a re-run picks up the new port/UUID/path
   "$RCD/${SB_SERVICE}.sh" restart
   sleep 1
