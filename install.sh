@@ -228,18 +228,25 @@ if [ -z "$ZONE_ID" ]; then
 fi
 [ -n "$ZONE_ID" ] || die "could not resolve zone for $HOST; pass --zone"
 
-# ---------------- port ----------------/uuid/path ----------------
+# ---------------- port / uuid / path (reuse existing state on re-run) ----------------
+# meta.env is written before the config; on a re-run keep the same port, UUID
+# and WS path so clients do not break and the running process keeps matching.
+meta_get() { [ -f "$META_FILE" ] && sed -n "s/^$1=//p" "$META_FILE" | head -n1 || true; }
+
 if [ -z "$PORT" ]; then
-  PORT="$(awk 'BEGIN{srand(); printf "%d", 20000+int(rand()*40000)}')"
+  PORT="$(meta_get PORT)"
+  [ -n "$PORT" ] || PORT="$(awk 'BEGIN{srand(); printf "%d", 20000+int(rand()*40000)}')"
 fi
 case "$PORT" in ''|*[!0-9]*) die "bad --port: $PORT" ;; esac
 [ "$PORT" -ge 1024 ] && [ "$PORT" -le 65535 ] || die "port out of range: $PORT"
 
 if [ -z "$UUID" ]; then
-  UUID="$(awk 'BEGIN{srand(); printf "%04x%04x-%04x-4%03x-%04x-%04x%04x%04x", int(rand()*65536), int(rand()*65536), int(rand()*65536), int(rand()*4096), int(rand()*16384)+32768, int(rand()*65536), int(rand()*65536), int(rand()*65536)}')"
+  UUID="$(meta_get UUID)"
+  [ -n "$UUID" ] || UUID="$(awk 'BEGIN{srand(); printf "%04x%04x-%04x-4%03x-%04x-%04x%04x%04x", int(rand()*65536), int(rand()*65536), int(rand()*65536), int(rand()*4096), int(rand()*16384)+32768, int(rand()*65536), int(rand()*65536), int(rand()*65536)}')"
 fi
 if [ -z "$WS_PATH" ]; then
-  WS_PATH="/$(awk 'BEGIN{srand(); printf "%08x%08x", int(rand()*4294967295), int(rand()*4294967295)}')"
+  WS_PATH="$(meta_get WS_PATH)"
+  [ -n "$WS_PATH" ] || WS_PATH="/$(awk 'BEGIN{srand(); printf "%08x%08x", int(rand()*4294967295), int(rand()*4294967295)}')"
 fi
 
 log "host=$HOST zone=$ZONE_ID account=$ACCOUNT_ID arch=$SB_ARCH port=$PORT sing-box=$SINGBOX_VERSION"
@@ -387,8 +394,11 @@ WantedBy=multi-user.target
 UNIT
 
   systemctl daemon-reload
-  systemctl enable --now "$SB_SERVICE" >/dev/null
-  systemctl enable --now "$CF_SERVICE" >/dev/null
+  systemctl enable "$SB_SERVICE" >/dev/null
+  systemctl enable "$CF_SERVICE" >/dev/null
+  # restart (not just --now) so a re-run picks up the new port/UUID/path
+  systemctl restart "$SB_SERVICE" >/dev/null
+  systemctl restart "$CF_SERVICE" >/dev/null
   log "systemd services enabled and started"
 else
   RCD="/usr/local/etc/rc.d"
@@ -439,9 +449,10 @@ case "\$1" in
 esac
 RCD
   chmod 0755 "$RCD/${CF_SERVICE}.sh"
-  "$RCD/${SB_SERVICE}.sh" start
+  # restart (not just start) so a re-run picks up the new port/UUID/path
+  "$RCD/${SB_SERVICE}.sh" restart
   sleep 1
-  "$RCD/${CF_SERVICE}.sh" start
+  "$RCD/${CF_SERVICE}.sh" restart
   log "rc.d services started"
 fi
 
